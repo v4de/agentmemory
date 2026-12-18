@@ -53,11 +53,14 @@ fi
 
 echo ""
 echo "=== Building agentmemory server image ==="
-$ENGINE build $LOAD_FLAG -t "$IMAGE_NAME" -f Dockerfile .
+# The server image is built from the repository source (context = repo root).
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+$ENGINE build $LOAD_FLAG -t "$IMAGE_NAME" -f "$SCRIPT_DIR/Dockerfile" "$REPO_ROOT"
 
 echo ""
 echo "=== Building MCP shim image (for gateway backend) ==="
-$ENGINE build $LOAD_FLAG -t "$SHIM_IMAGE_NAME" -f Dockerfile.mcp-shim .
+$ENGINE build $LOAD_FLAG -t "$SHIM_IMAGE_NAME" -f "$SCRIPT_DIR/Dockerfile.mcp-shim" "$SCRIPT_DIR"
 
 echo ""
 echo "=== Creating persistent volumes ==="
@@ -81,12 +84,12 @@ echo ""
 echo "=== Starting agentmemory container ==="
 
 # Mount .env file if it exists (for LLM/embedding provider keys)
-# agentmemory reads from ~/.agentmemory/.env — inside the container
-# the node user's home is /home/node
+# The container entrypoint reads /etc/agentmemory/.env and exports each
+# variable before it starts agentmemory.
 ENV_FILE="$HOME/.agentmemory/.env"
 ENV_MOUNT=""
 if [ -f "$ENV_FILE" ]; then
-    ENV_MOUNT="-v ${ENV_FILE}:/home/node/.agentmemory/.env:ro"
+    ENV_MOUNT="-v ${ENV_FILE}:/etc/agentmemory/.env:ro"
     echo "  Mounting .env from: $ENV_FILE"
 fi
 

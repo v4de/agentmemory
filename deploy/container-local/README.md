@@ -13,7 +13,7 @@ flowchart LR
 
         subgraph containers["Podman / Docker"]
             shim["agentmemory-mcp-shim<br/>(stdio)"]
-            server["agentmemory server<br/>:3111 (iii-engine + Node)"]
+            server["agentmemory server<br/>:3111 (iii engine + Node)"]
             viewer["viewer<br/>:3113"]
             volume[("agentmemory-data<br/>/data volume")]
             secrets[("agentmemory-secrets<br/>shared secret")]
@@ -29,7 +29,7 @@ flowchart LR
 ```
 
 **How it works:**
-- The **agentmemory** container runs the full server (iii-engine v0.11.2 +
+- The **agentmemory** container runs the full server (iii engine v0.25.1 with Worker Compose +
   Node worker + local embeddings) bound to `localhost:3111` and `:3113` (viewer).
 - Your **agent** (Claude Code, Cursor, Kiro, VS Code, etc.) spawns the
   pre-built `agentmemory-mcp-shim` container as a stdio MCP server.
@@ -79,9 +79,9 @@ Replace `podman` with `docker` in all commands below if using Docker.
 ### 1. Build the images
 
 ```bash
-cd deploy/container-local
-podman build --load -t agentmemory -f Dockerfile .
-podman build --load -t agentmemory-mcp-shim -f Dockerfile.mcp-shim .
+# The server image is built from the repository source: run from the repo root.
+podman build --load -t agentmemory -f deploy/container-local/Dockerfile .
+podman build --load -t agentmemory-mcp-shim -f deploy/container-local/Dockerfile.mcp-shim deploy/container-local
 ```
 
 > Docker does not need `--load` — omit it if using `docker build`.
@@ -331,9 +331,10 @@ podman start agentmemory
 # Logs
 podman logs -f agentmemory
 
-# Rebuild after agentmemory version bump
+# Rebuild after updating the repository (stop agentmemory first; keep the volumes)
 podman rm -f agentmemory
-podman build --load -t agentmemory --build-arg AGENTMEMORY_VERSION=0.9.25 -f Dockerfile .
+git pull   # or merge the release tag you want
+podman build --load -t agentmemory -f deploy/container-local/Dockerfile .
 podman run -d --name agentmemory --restart unless-stopped \
     -p "127.0.0.1:3111:3111" -p "127.0.0.1:3113:3113" \
     -v "agentmemory-data:/data" -v "agentmemory-secrets:/secrets" agentmemory
@@ -371,6 +372,9 @@ podman run -d --name agentmemory --restart unless-stopped \
 | Gateway shows `agentmemory` with 0 tools | The shim can't reach `:3111`. Check `podman ps` — is the agentmemory server container running? |
 | `AGENTMEMORY_URL` connection refused | Containers must use the host loopback address (`host.containers.internal` for Podman, `host.docker.internal` for Docker), not `localhost`. |
 | Secret mismatch / 401 from agentmemory | Both containers must mount the same `agentmemory-secrets` volume. Verify: `podman run --rm -v agentmemory-secrets:/run/secrets:ro agentmemory-mcp-shim cat /run/secrets/.hmac` |
+| MCP calls fail with a message about sending the secret over plain HTTP (agentmemory 0.9.35+) | The secret is never sent over `http://` to a non-loopback host such as `host.containers.internal`. Reach the server over loopback (for example run the shim with `--network container:agentmemory` and `AGENTMEMORY_URL` set to the `localhost` URL on port 3111) or put HTTPS in front. |
+| LLM summaries, compression or graph extraction stop working after the upgrade (0.9.32+) | A provider key alone no longer enables them. Add `AGENTMEMORY_LLM_PROVIDER=openai` (or another provider) to `~/.agentmemory/.env`. |
+| Build fails fetching npm packages or the iii workers | Put your corporate CA (`*.crt`) in `deploy/container-local/certificates/`. It is trusted at build time and at runtime. |
 | Port 3111 already in use | Another agentmemory / iii-engine is running. Find it: `lsof -i :3111` (Linux/macOS) or `netstat -ano | findstr :3111` (Windows) |
 | Image build fails pulling iiidev/iii | Container engine needs Docker Hub access. Check proxy/registry config. |
 | `--load` flag error with Docker | Docker doesn't need `--load` — the setup scripts handle this automatically. Only Podman requires it. |

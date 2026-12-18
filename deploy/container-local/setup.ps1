@@ -44,15 +44,20 @@ $ShimImageName = "agentmemory-mcp-shim"
 $RestPort = 3111
 $ViewerPort = 3113
 
+# The server image is built from the repository source, so its build context is
+# the repository root. The shim image uses this folder as its context.
+$ScriptDir = $PSScriptRoot
+$RepoRoot = (Resolve-Path (Join-Path $ScriptDir "..\..")).Path
+
 # Podman requires --load to store the image in the local registry; docker does not.
-$BuildArgs = @("build", "-t", $ImageName, "-f", "Dockerfile", ".")
-if ($Engine -eq "podman") { $BuildArgs = @("build", "--load", "-t", $ImageName, "-f", "Dockerfile", ".") }
+$BuildArgs = @("build", "-t", $ImageName, "-f", (Join-Path $ScriptDir "Dockerfile"), $RepoRoot)
+if ($Engine -eq "podman") { $BuildArgs = @("build", "--load", "-t", $ImageName, "-f", (Join-Path $ScriptDir "Dockerfile"), $RepoRoot) }
 
 Write-Host "`n=== Building agentmemory server image ===" -ForegroundColor Cyan
 & $Engine @BuildArgs
 
-$ShimBuildArgs = @("build", "-t", $ShimImageName, "-f", "Dockerfile.mcp-shim", ".")
-if ($Engine -eq "podman") { $ShimBuildArgs = @("build", "--load", "-t", $ShimImageName, "-f", "Dockerfile.mcp-shim", ".") }
+$ShimBuildArgs = @("build", "-t", $ShimImageName, "-f", (Join-Path $ScriptDir "Dockerfile.mcp-shim"), $ScriptDir)
+if ($Engine -eq "podman") { $ShimBuildArgs = @("build", "--load", "-t", $ShimImageName, "-f", (Join-Path $ScriptDir "Dockerfile.mcp-shim"), $ScriptDir) }
 
 Write-Host "`n=== Building MCP shim image (for gateway backend) ===" -ForegroundColor Cyan
 & $Engine @ShimBuildArgs
@@ -78,12 +83,12 @@ if ($existing) {
 Write-Host "`n=== Starting agentmemory container ===" -ForegroundColor Cyan
 
 # Mount .env file if it exists (for LLM/embedding provider keys)
-# agentmemory reads from ~/.agentmemory/.env — inside the container
-# the node user's home is /home/node
+# The container entrypoint reads /etc/agentmemory/.env and exports each
+# variable before it starts agentmemory.
 $EnvFile = Join-Path $env:USERPROFILE ".agentmemory\.env"
 $EnvMount = @()
 if (Test-Path $EnvFile) {
-    $EnvMount = @("-v", "${EnvFile}:/home/node/.agentmemory/.env:ro")
+    $EnvMount = @("-v", "${EnvFile}:/etc/agentmemory/.env:ro")
     Write-Host "  Mounting .env from: $EnvFile" -ForegroundColor Gray
 }
 
