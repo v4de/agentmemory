@@ -13,7 +13,9 @@
 #      Compose passes only the parent's environment to the worker, so the file
 #      is loaded here. Variables already set with `-e` win over the file.
 #      Values are never printed.
-#   4. Execs the shared runtime entrypoint.
+#   4. Copies the iii workers and lock baked into the image onto the data
+#      volume, so iii starts offline with --frozen.
+#   5. Execs the shared runtime entrypoint.
 
 set -eu
 
@@ -71,5 +73,31 @@ fi
 # Enable all tools server-side so the MCP shim exposes the full set
 export AGENTMEMORY_TOOLS="${AGENTMEMORY_TOOLS:-all}"
 
-# --- 4. Hand over to the shared runtime entrypoint ---------------------------
+# --- 4. Seed the iii worker cache --------------------------------------------
+# The image carries the state and http workers and their lock (see the
+# Dockerfile). Copy the packages the data volume lacks, and refresh the lock
+# beside the runtime compose file, so `iii compose --frozen` starts offline.
+DATA_DIR="${AGENTMEMORY_DATA_DIR:-/data}"
+COMPOSE_STATE_DIR="${III_COMPOSE_STATE_DIR:-$DATA_DIR/compose-state}"
+SEED_DIR="${AGENTMEMORY_WORKER_CACHE:-/opt/iii-cache}/packages"
+if [ -d "$SEED_DIR" ]; then
+  mkdir -p "$COMPOSE_STATE_DIR/packages"
+  seeded=0
+  for pkg in "$SEED_DIR"/* "$SEED_DIR"/.[!.]*; do
+    [ -e "$pkg" ] || continue
+    name="$(basename "$pkg")"
+    if [ ! -e "$COMPOSE_STATE_DIR/packages/$name" ]; then
+      cp -a "$pkg" "$COMPOSE_STATE_DIR/packages/$name"
+      seeded=$((seeded + 1))
+    fi
+  done
+  chown -R node:node "$COMPOSE_STATE_DIR"
+  echo "[agentmemory] Seeded $seeded iii worker package entr(y|ies) from the image."
+fi
+if [ -f /opt/agentmemory/worker-compose.lock ]; then
+  cp /opt/agentmemory/worker-compose.lock "$DATA_DIR/worker-compose.runtime.lock"
+  chown node:node "$DATA_DIR/worker-compose.runtime.lock"
+fi
+
+# --- 5. Hand over to the shared runtime entrypoint ---------------------------
 exec /usr/local/bin/agentmemory-entrypoint "$@"

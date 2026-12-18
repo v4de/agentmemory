@@ -142,8 +142,10 @@ the data volume (SQLite, embeddings, streams) is never exposed:
       - run
       - --rm
       - -i
+      - --network
+      - container:agentmemory
       - -e
-      - AGENTMEMORY_URL=http://host.containers.internal:3111
+      - AGENTMEMORY_URL=http://localhost:3111
       - -v
       - agentmemory-secrets:/run/secrets:ro
       - agentmemory-mcp-shim
@@ -160,8 +162,10 @@ the data volume (SQLite, embeddings, streams) is never exposed:
       - run
       - --rm
       - -i
+      - --network
+      - container:agentmemory
       - -e
-      - AGENTMEMORY_URL=http://host.docker.internal:3111
+      - AGENTMEMORY_URL=http://localhost:3111
       - -v
       - agentmemory-secrets:/run/secrets:ro
       - agentmemory-mcp-shim
@@ -184,8 +188,13 @@ If you're not using an MCP Gateway, you can connect agents directly to the
 containerized agentmemory server. Each agent spawns the `agentmemory-mcp-shim`
 container as a stdio MCP server.
 
-Replace `podman` with `docker` and `host.containers.internal` with
-`host.docker.internal` if using Docker.
+Replace `podman` with `docker` if using Docker.
+
+The shim joins the `agentmemory` container's network (`--network
+container:agentmemory`) and calls it on `localhost`. Since agentmemory 0.9.35
+the shim refuses to send the secret over plain HTTP to any host that is not
+loopback, so `host.containers.internal` no longer works. The `agentmemory`
+container must be running when a client starts the shim.
 
 ### Claude Code (`~/.claude.json`)
 
@@ -196,7 +205,8 @@ Replace `podman` with `docker` and `host.containers.internal` with
       "command": "podman",
       "args": [
         "run", "--rm", "-i",
-        "-e", "AGENTMEMORY_URL=http://host.containers.internal:3111",
+        "--network", "container:agentmemory",
+        "-e", "AGENTMEMORY_URL=http://localhost:3111",
         "-v", "agentmemory-secrets:/run/secrets:ro",
         "agentmemory-mcp-shim"
       ]
@@ -214,7 +224,8 @@ Replace `podman` with `docker` and `host.containers.internal` with
       "command": "podman",
       "args": [
         "run", "--rm", "-i",
-        "-e", "AGENTMEMORY_URL=http://host.containers.internal:3111",
+        "--network", "container:agentmemory",
+        "-e", "AGENTMEMORY_URL=http://localhost:3111",
         "-v", "agentmemory-secrets:/run/secrets:ro",
         "agentmemory-mcp-shim"
       ]
@@ -232,7 +243,8 @@ Replace `podman` with `docker` and `host.containers.internal` with
       "command": "podman",
       "args": [
         "run", "--rm", "-i",
-        "-e", "AGENTMEMORY_URL=http://host.containers.internal:3111",
+        "--network", "container:agentmemory",
+        "-e", "AGENTMEMORY_URL=http://localhost:3111",
         "-v", "agentmemory-secrets:/run/secrets:ro",
         "agentmemory-mcp-shim"
       ]
@@ -250,7 +262,8 @@ Replace `podman` with `docker` and `host.containers.internal` with
       "command": "podman",
       "args": [
         "run", "--rm", "-i",
-        "-e", "AGENTMEMORY_URL=http://host.containers.internal:3111",
+        "--network", "container:agentmemory",
+        "-e", "AGENTMEMORY_URL=http://localhost:3111",
         "-v", "agentmemory-secrets:/run/secrets:ro",
         "agentmemory-mcp-shim"
       ]
@@ -267,7 +280,8 @@ Replace `podman` with `docker` and `host.containers.internal` with
     "agentmemory": {
       "type": "local",
       "command": ["podman", "run", "--rm", "-i",
-        "-e", "AGENTMEMORY_URL=http://host.containers.internal:3111",
+        "--network", "container:agentmemory",
+        "-e", "AGENTMEMORY_URL=http://localhost:3111",
         "-v", "agentmemory-secrets:/run/secrets:ro",
         "agentmemory-mcp-shim"
       ],
@@ -286,7 +300,8 @@ Replace `podman` with `docker` and `host.containers.internal` with
       "command": "podman",
       "args": [
         "run", "--rm", "-i",
-        "-e", "AGENTMEMORY_URL=http://host.containers.internal:3111",
+        "--network", "container:agentmemory",
+        "-e", "AGENTMEMORY_URL=http://localhost:3111",
         "-v", "agentmemory-secrets:/run/secrets:ro",
         "agentmemory-mcp-shim"
       ]
@@ -370,7 +385,8 @@ podman run -d --name agentmemory --restart unless-stopped \
 | Symptom | Fix |
 |---------|-----|
 | Gateway shows `agentmemory` with 0 tools | The shim can't reach `:3111`. Check `podman ps` — is the agentmemory server container running? |
-| `AGENTMEMORY_URL` connection refused | Containers must use the host loopback address (`host.containers.internal` for Podman, `host.docker.internal` for Docker), not `localhost`. |
+| `AGENTMEMORY_URL` connection refused, or `container agentmemory not found` | The shim shares the `agentmemory` container's network. Start that container first, and keep `--network container:agentmemory` in the client config. |
+| `REGISTRY_UNREACHABLE` for `api.workers.iii.dev` | The image runs iii with `--frozen` and the workers built into it. This error means the build-time download was skipped. Rebuild the image, and check that `III_FETCH_VERSION` is 0.28.0 or newer. |
 | Secret mismatch / 401 from agentmemory | Both containers must mount the same `agentmemory-secrets` volume. Verify: `podman run --rm -v agentmemory-secrets:/run/secrets:ro agentmemory-mcp-shim cat /run/secrets/.hmac` |
 | MCP calls fail with a message about sending the secret over plain HTTP (agentmemory 0.9.35+) | The secret is never sent over `http://` to a non-loopback host such as `host.containers.internal`. Reach the server over loopback (for example run the shim with `--network container:agentmemory` and `AGENTMEMORY_URL` set to the `localhost` URL on port 3111) or put HTTPS in front. |
 | LLM summaries, compression or graph extraction stop working after the upgrade (0.9.32+) | A provider key alone no longer enables them. Add `AGENTMEMORY_LLM_PROVIDER=openai` (or another provider) to `~/.agentmemory/.env`. |

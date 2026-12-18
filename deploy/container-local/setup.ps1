@@ -146,7 +146,8 @@ function Show-McpServersJson {
       "command": "$Engine",
       "args": [
         "run", "--rm", "-i",
-        "-e", "AGENTMEMORY_URL=http://${HostAddr}:$RestPort",
+        "--network", "container:$ContainerName",
+        "-e", "AGENTMEMORY_URL=http://localhost:3111",
         "-v", "${SecretsVolume}:/run/secrets:ro",
         "$ShimImageName"
       ]
@@ -169,8 +170,10 @@ function Show-GatewayConfig {
       - run
       - --rm
       - -i
+      - --network
+      - container:$ContainerName
       - -e
-      - AGENTMEMORY_URL=http://${HostAddr}:$RestPort
+      - AGENTMEMORY_URL=http://localhost:3111
       - -v
       - ${SecretsVolume}:/run/secrets:ro
       - $ShimImageName
@@ -191,7 +194,8 @@ function Show-VscodeConfig {
       "command": "$Engine",
       "args": [
         "run", "--rm", "-i",
-        "-e", "AGENTMEMORY_URL=http://${HostAddr}:$RestPort",
+        "--network", "container:$ContainerName",
+        "-e", "AGENTMEMORY_URL=http://localhost:3111",
         "-v", "${SecretsVolume}:/run/secrets:ro",
         "$ShimImageName"
       ]
@@ -208,12 +212,12 @@ function Show-CodexConfig {
     Write-Host @"
 
 # Option 1: codex mcp add
-codex mcp add agentmemory -- $Engine run --rm -i -e AGENTMEMORY_URL=http://${HostAddr}:$RestPort -v ${SecretsVolume}:/run/secrets:ro $ShimImageName
+codex mcp add agentmemory -- $Engine run --rm -i --network container:$ContainerName -e AGENTMEMORY_URL=http://localhost:3111 -v ${SecretsVolume}:/run/secrets:ro $ShimImageName
 
 # Option 2: manual TOML (~/.codex/config.toml)
 [mcp_servers.agentmemory]
 command = "$Engine"
-args = ["run", "--rm", "-i", "-e", "AGENTMEMORY_URL=http://${HostAddr}:$RestPort", "-v", "${SecretsVolume}:/run/secrets:ro", "$ShimImageName"]
+args = ["run", "--rm", "-i", "--network", "container:$ContainerName", "-e", "AGENTMEMORY_URL=http://localhost:3111", "-v", "${SecretsVolume}:/run/secrets:ro", "$ShimImageName"]
 
 "@ -ForegroundColor Yellow
     Write-Host "  File: ~/.codex/config.toml" -ForegroundColor Gray

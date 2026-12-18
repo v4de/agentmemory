@@ -153,7 +153,8 @@ cat <<EOF
       "command": "$ENGINE",
       "args": [
         "run", "--rm", "-i",
-        "-e", "AGENTMEMORY_URL=http://${HOST_ADDR}:${REST_PORT}",
+        "--network", "container:${CONTAINER_NAME}",
+        "-e", "AGENTMEMORY_URL=http://localhost:3111",
         "-v", "${SECRETS_VOLUME}:/run/secrets:ro",
         "$SHIM_IMAGE_NAME"
       ]
@@ -177,8 +178,10 @@ cat <<EOF
       - run
       - --rm
       - -i
+      - --network
+      - container:${CONTAINER_NAME}
       - -e
-      - AGENTMEMORY_URL=http://${HOST_ADDR}:${REST_PORT}
+      - AGENTMEMORY_URL=http://localhost:3111
       - -v
       - ${SECRETS_VOLUME}:/run/secrets:ro
       - $SHIM_IMAGE_NAME
@@ -200,7 +203,8 @@ cat <<EOF
       "command": "$ENGINE",
       "args": [
         "run", "--rm", "-i",
-        "-e", "AGENTMEMORY_URL=http://${HOST_ADDR}:${REST_PORT}",
+        "--network", "container:${CONTAINER_NAME}",
+        "-e", "AGENTMEMORY_URL=http://localhost:3111",
         "-v", "${SECRETS_VOLUME}:/run/secrets:ro",
         "$SHIM_IMAGE_NAME"
       ]
@@ -218,12 +222,12 @@ cat <<EOF
 === Codex CLI (~/.codex/config.toml) ===
 
 # Option 1: codex mcp add
-codex mcp add agentmemory -- $ENGINE run --rm -i -e AGENTMEMORY_URL=http://${HOST_ADDR}:${REST_PORT} -v ${SECRETS_VOLUME}:/run/secrets:ro $SHIM_IMAGE_NAME
+codex mcp add agentmemory -- $ENGINE run --rm -i --network container:${CONTAINER_NAME} -e AGENTMEMORY_URL=http://localhost:3111 -v ${SECRETS_VOLUME}:/run/secrets:ro $SHIM_IMAGE_NAME
 
 # Option 2: manual TOML (~/.codex/config.toml)
 [mcp_servers.agentmemory]
 command = "$ENGINE"
-args = ["run", "--rm", "-i", "-e", "AGENTMEMORY_URL=http://${HOST_ADDR}:${REST_PORT}", "-v", "${SECRETS_VOLUME}:/run/secrets:ro", "$SHIM_IMAGE_NAME"]
+args = ["run", "--rm", "-i", "--network", "container:${CONTAINER_NAME}", "-e", "AGENTMEMORY_URL=http://localhost:3111", "-v", "${SECRETS_VOLUME}:/run/secrets:ro", "$SHIM_IMAGE_NAME"]
 
   File: ~/.codex/config.toml
 EOF

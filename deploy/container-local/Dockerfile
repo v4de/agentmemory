@@ -4,6 +4,16 @@
 #   - custom CA certificates (e.g. Zscaler) trusted at build time and at runtime
 #   - a wrapper entrypoint that keeps the HMAC secret in a separate volume and
 #     loads provider keys from a mounted .env file
+#   - the state and http workers downloaded at build time, so the container
+#     starts offline (`iii compose --frozen`)
+#
+# Why the workers are downloaded at build time: iii 0.25 fetches them from
+# api.workers.iii.dev on every start, and its HTTP client trusts only its
+# built-in root certificates. Behind a TLS-inspecting proxy (Zscaler) that
+# fails with REGISTRY_UNREACHABLE (https://github.com/iii-hq/iii/issues/2499).
+# iii 0.28 trusts the system store, so it is used for the download only. The
+# engine that runs stays on III_VERSION: 0.26+ removed registerTrigger, which
+# agentmemory still uses.
 #
 # Build from the repository root (the build context must be the repo root):
 #   podman build --load -t agentmemory -f deploy/container-local/Dockerfile .
@@ -12,6 +22,8 @@
 ARG III_VERSION=0.25.1
 ARG STATE_VERSION=0.22.22
 ARG HTTP_VERSION=0.22.8
+# Used only to download the workers. Needs system-trust-store support (0.28+).
+ARG III_FETCH_VERSION=0.28.0
 
 FROM node:24-slim AS agent-build
 WORKDIR /opt/agentmemory
@@ -33,13 +45,16 @@ RUN npm run build \
 
 FROM iiidev/iii:${III_VERSION} AS iii-engine
 
+FROM iiidev/iii:${III_FETCH_VERSION} AS iii-fetcher
+
 FROM node:24-slim
 ARG III_VERSION
 ARG STATE_VERSION
 ARG HTTP_VERSION
+ARG III_FETCH_VERSION
 
-# Custom CA certificates - iii downloads its state and http workers over HTTPS
-# on first start, and agentmemory calls LLM / embedding APIs.
+# Custom CA certificates - the build downloads the iii workers over HTTPS,
+# and agentmemory calls LLM / embedding APIs at runtime.
 COPY deploy/container-local/certificates/*.crt /usr/local/share/ca-certificates/
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates gosu tini \
@@ -75,7 +90,34 @@ ENV III_VERSION=${III_VERSION} \
     III_TELEMETRY_ENABLED=false \
     MALLOC_ARENA_MAX=2 \
     NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
-    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    AGENTMEMORY_WORKER_CACHE=/opt/iii-cache
+
+# Download the state and http workers with the newer iii, into a seed cache.
+# This writes /opt/agentmemory/worker-compose.lock. The lock is keyed by each
+# container's worker and version, so it also matches the runtime copy of the
+# compose file that the entrypoint generates. The fetcher binary is removed.
+COPY --from=iii-fetcher /app/iii /tmp/iii-fetch
+RUN set -e; \
+    cd /opt/agentmemory; \
+    cp worker-compose.yaml /tmp/worker-compose.orig.yaml; \
+    HOME=/tmp/iii-fetch-home III_COMPOSE_STATE_DIR="${AGENTMEMORY_WORKER_CACHE}" \
+      /tmp/iii-fetch compose build -f worker-compose.yaml; \
+    if ! cmp -s worker-compose.yaml /tmp/worker-compose.orig.yaml; then \
+      echo "iii ${III_FETCH_VERSION} rewrote worker-compose.yaml; check its upgrade notes" >&2; exit 1; \
+    fi; \
+    test -s worker-compose.lock; \
+    ls -d "${AGENTMEMORY_WORKER_CACHE}/packages/state-${STATE_VERSION}-"* \
+          "${AGENTMEMORY_WORKER_CACHE}/packages/http-${HTTP_VERSION}-"*; \
+    rm -rf /tmp/iii-fetch /tmp/iii-fetch-home /tmp/worker-compose.orig.yaml /opt/agentmemory/.iii; \
+    chown node:node worker-compose.lock
+
+# Start iii offline: --frozen uses only the lock and the cache, never the registry.
+RUN set -e; \
+    sed -i 's/ --up --file / --up --frozen --file /' /usr/local/bin/agentmemory-entrypoint; \
+    if ! grep -q -- ' --up --frozen --file ' /usr/local/bin/agentmemory-entrypoint; then \
+      echo "could not add --frozen to deploy/runtime/entrypoint.sh" >&2; exit 1; \
+    fi
 
 # Secrets volume (HMAC) and the mount point for the optional .env file
 RUN mkdir -p /data /secrets /etc/agentmemory
