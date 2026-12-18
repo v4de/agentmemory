@@ -1,14 +1,22 @@
 export type ConnectOptions = {
   dryRun: boolean;
   force: boolean;
-  /**
-   * When true, the Codex adapter additionally writes a global
-   * `~/.codex/hooks.json` block referencing absolute paths to bundled hook
-   * scripts. Workaround for openai/codex#16430, which prevents plugin-local
-   * hooks from dispatching on Codex Desktop. No-op for other adapters.
-   */
   withHooks?: boolean;
+  withMcp?: boolean;
+  /**
+   * When true (default), after wiring the agent's MCP/hooks, also write a
+   * memory-usage guideline into the agent's native rules file so hook-less
+   * agents proactively call memory_recall / memory_save. Disabled with
+   * `--no-guidelines`. No-op for agents without a guideline target.
+   */
+  guidelines?: boolean;
 };
+
+export type AutoCapture =
+  | "built-in"
+  | "with-hooks"
+  | "plugin"
+  | "plugin-or-with-hooks";
 
 export type ConnectAdapter = {
   name: string;
@@ -21,12 +29,16 @@ export type ConnectAdapter = {
    * opt-in bridge for MCP-only clients.
    */
   protocolNote?: string;
+  category?: "native" | "mcp";
+  autoCapture?: AutoCapture;
   detect(): boolean;
   install(opts: ConnectOptions): Promise<ConnectResult>;
 };
 
+export type HookState = "installed" | "skipped";
+
 export type ConnectResult =
-  | { kind: "installed"; mutatedPath?: string; backupPath?: string }
-  | { kind: "already-wired"; mutatedPath?: string }
+  | { kind: "installed"; mutatedPath?: string; backupPath?: string; hooks?: HookState }
+  | { kind: "already-wired"; mutatedPath?: string; hooks?: HookState }
   | { kind: "stub"; reason: string }
   | { kind: "skipped"; reason: string };

@@ -1,14 +1,22 @@
-import type { ISdk } from "iii-sdk";
+import type { GraphObservationAuthorization } from "./graph-retrieval.js";
+import type { IIIClient } from "iii-sdk";
 import type {
   CompactLessonResult,
   CompactSearchResult,
   CompressedObservation,
   HybridSearchResult,
   Lesson,
+  Memory,
 } from "../types.js";
+import { getSearchResultLayer, isSearchLayer, matchesSearchLayer, type SearchLayer, type SearchResultLayer } from "../state/search-layer.js";
+import type { HybridSearchRequest } from "../state/hybrid-search.js";
 import { KV } from "../state/schema.js";
 import { StateKV } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
+import {
+  indexObservationSession,
+  lookupObservationSession,
+} from "../state/obs-index.js";
 import { recordAccessBatch } from "./access-tracker.js";
 import {
   getAgentId,
@@ -16,13 +24,11 @@ import {
   getFollowupWindowSeconds,
 } from "../config.js";
 import { logger } from "../logger.js";
+import { withoutObservationSource } from "./observation-source.js";
 import { getCounters } from "../telemetry/setup.js";
+import { memoryToObservation } from "../state/memory-utils.js";
+import { getSearchIndex } from "./search.js";
 
-// #771: smart-search followup-rate diagnostic. Stored per session as
-// the most recent search payload, used to detect whether the next
-// search inside the window had a disjoint result set. sessionId is
-// duplicated into the row so the hourly sweep can delete by it
-// (StateKV.list returns values only).
 export interface RecentSearch {
   sessionId: string;
   query: string;
@@ -71,11 +77,12 @@ export function resetFollowupStatsForTests(): void {
 // Compact mode trims each lesson's content for at-a-glance display. The
 // full content is fetched via memory_lesson_recall when the caller needs it.
 const LESSON_CONTENT_PREVIEW_CHARS = 240;
+const SCOPED_RETRY_CANDIDATES = 1000;
 
 export function registerSmartSearchFunction(
-  sdk: ISdk,
+  sdk: IIIClient,
   kv: StateKV,
-  searchFn: (query: string, limit: number) => Promise<HybridSearchResult[]>,
+  searchFn: (query: string, limit: number, targetLayer?: SearchLayer, authorizeGraph?: GraphObservationAuthorization, request?: HybridSearchRequest) => Promise<HybridSearchResult[]>,
 ): void {
   sdk.registerFunction("mem::smart-search",
     async (data: {
@@ -84,38 +91,60 @@ export function registerSmartSearchFunction(
       limit?: number;
       project?: string;
       includeLessons?: boolean;
+      targetLayer?: SearchLayer;
       // optional per-call agent filter for runtimes routing many
       // roles through one server. "*" opts out of the env-default
       // scope and returns hits from every agent.
       agentId?: string;
-      // #771: session anchor for the followup-rate diagnostic. The
-      // API trigger fills this from req.body / headers; direct
-      // sdk.trigger callers can pass it explicitly.
+      callerAgentId?: string;
       sessionId?: string;
-      // #771: marks viewer-originated searches so the diagnostic
-      // ignores them — only agent-initiated re-queries should count.
       source?: string;
     }) => {
 
-      // Compute the agent filter once, up front. Both the expandIds
-      // branch and the hybrid-search branch consult it — otherwise
-      // expandIds becomes a cross-agent leak (#554 follow-up).
+      if (data.targetLayer !== undefined && !isSearchLayer(data.targetLayer)) {
+        throw new Error("mem::smart-search: targetLayer must be one of 'all', 'memory', or 'observation'");
+      }
+      const targetLayer = data.targetLayer ?? "all";
       const isolated = isAgentScopeIsolated();
       const explicitAgentId =
         typeof data.agentId === "string" && data.agentId.trim().length > 0
           ? data.agentId.trim()
           : undefined;
       const wildcardAgent = explicitAgentId === "*";
+      const envAgentId = isolated ? getAgentId() : undefined;
+      const callerAgentId =
+        !isolated && typeof data.callerAgentId === "string" && data.callerAgentId.trim().length > 0
+          ? data.callerAgentId.trim().slice(0, 128)
+          : undefined;
       const filterAgentId = wildcardAgent
         ? undefined
-        : explicitAgentId ?? (isolated ? getAgentId() : undefined);
+        : explicitAgentId ?? envAgentId ?? callerAgentId;
+      const project =
+        typeof data.project === "string" && data.project.trim()
+          ? data.project.trim()
+          : undefined;
+      if (
+        isolated &&
+        !wildcardAgent &&
+        !explicitAgentId &&
+        !envAgentId
+      ) {
+        throw new Error(
+          "mem::smart-search: AGENTMEMORY_AGENT_SCOPE=isolated is set but " +
+            "no agent id is available (env AGENT_ID unset and no explicit " +
+            "agentId in the call). Refusing to read cross-agent rows. " +
+            'Pass agentId: "*" to opt in to a wildcard read.',
+        );
+      }
+
+      const matchesProject = project ? makeProjectMatcher(kv, project) : undefined;
 
       if (data.expandIds && data.expandIds.length > 0) {
-        const raw = data.expandIds.slice(0, 20);
+        const raw = data.expandIds.slice(0, 100);
         const items = raw.map((entry) => {
           if (typeof entry === "string") return { obsId: entry, sessionId: undefined as string | undefined };
-          if (entry && typeof entry === "object" && typeof (entry as any).obsId === "string") {
-            return { obsId: (entry as any).obsId, sessionId: (entry as any).sessionId as string | undefined };
+          if (entry && typeof entry === "object" && typeof entry.obsId === "string") {
+            return { obsId: entry.obsId, sessionId: typeof entry.sessionId === "string" ? entry.sessionId : undefined };
           }
           return null;
         }).filter((item): item is NonNullable<typeof item> => item !== null);
@@ -124,34 +153,40 @@ export function registerSmartSearchFunction(
           obsId: string;
           sessionId: string;
           observation: CompressedObservation;
+          layer: SearchResultLayer;
         }> = [];
 
-        const results = await Promise.all(
-          items.map(({ obsId, sessionId }) =>
-            findObservation(kv, obsId, sessionId).then((obs) =>
-              obs ? { obsId, sessionId: obs.sessionId, observation: obs } : null,
-            ),
-          ),
-        );
-        for (const r of results) {
-          if (r) expanded.push(r);
+        let attempted = 0;
+        for (let offset = 0; offset < items.length && expanded.length < 20; offset += 10) {
+          const batch = items.slice(offset, offset + 10);
+          const results = await Promise.all(batch.map(({ obsId, sessionId }) => findObservation(kv, obsId, sessionId)));
+          attempted += batch.length;
+          for (const result of results) {
+            if (!result) continue;
+            const { observation, layer } = result;
+            if (!matchesSearchLayer(observation.id, observation.sessionId, targetLayer, layer)) continue;
+            if (filterAgentId && observation.agentId !== filterAgentId) continue;
+            if (matchesProject && !await matchesProject(observation.id, observation.sessionId)) continue;
+            expanded.push({
+              obsId: observation.id,
+              sessionId: observation.sessionId,
+              observation: withoutObservationSource(observation),
+              layer,
+            });
+          }
         }
-
-        const scoped = filterAgentId
-          ? expanded.filter((e) => e.observation.agentId === filterAgentId)
-          : expanded;
+        const scoped = expanded.slice(0, 20);
 
         void recordAccessBatch(
           kv,
           scoped.map((e) => e.observation.id),
         );
 
-        const truncated = data.expandIds.length > raw.length;
+        const truncated = data.expandIds.length > raw.length || attempted < items.length || expanded.length > scoped.length;
         logger.info("Smart search expanded", {
           requested: data.expandIds.length,
-          attempted: raw.length,
+          attempted,
           returned: scoped.length,
-          filteredOutOfScope: expanded.length - scoped.length,
           truncated,
         });
         return { mode: "expanded", results: scoped, truncated };
@@ -165,38 +200,89 @@ export function registerSmartSearchFunction(
       // Lesson recall stays capped: lessons are denser than raw
       // observations so 10 covers most recall flows.
       const lessonLimit = Math.min(limit, 10);
-      const includeLessons = data.includeLessons !== false;
-
-      // Over-fetch when filtering. Hybrid search can't filter on
-      // agentId (BM25/vector indexes don't carry it), so we ask the
-      // searcher for more hits than we need and trim post-filter. 3×
-      // is a defensible middle ground: enough headroom for a small
-      // workload, capped at 300 so a 100-limit request never asks for
-      // thousands of hits.
-      const overFetchLimit = filterAgentId
-        ? Math.min(limit * 3, 300)
+      const includeLessons = targetLayer === "all" && data.includeLessons !== false;
+      const overFetchLimit = filterAgentId || project
+        ? Math.max(Math.min(limit * 10, 300), 100)
         : limit;
 
+      const authorizeGraph: GraphObservationAuthorization = async (record, sessionId, read) => {
+        if (filterAgentId !== undefined && record.agentId !== filterAgentId) return false;
+        if (!project) return true;
+        if ("content" in record && record.project !== undefined) return record.project === project;
+        return (await read<{ project?: string }>(KV.sessions, sessionId))?.project === project;
+      };
+      const hybridRequest: HybridSearchRequest = { accepts: getSearchIndex().scopeFilter(project, filterAgentId) };
       const [hybridResults, lessons] = await Promise.all([
-        searchFn(data.query, overFetchLimit),
+        searchFn(data.query, overFetchLimit, targetLayer, authorizeGraph, hybridRequest),
         includeLessons
-          ? recallLessons(sdk, data.query, lessonLimit, data.project)
+          ? recallLessons(sdk, data.query, lessonLimit, project)
           : Promise.resolve([]),
       ]);
 
-      const filteredHybrid = filterAgentId
-        ? hybridResults
-            .filter((r) => r.observation.agentId === filterAgentId)
-            .slice(0, limit)
-        : hybridResults.slice(0, limit);
+      const scopeResults = async (results: HybridSearchResult[]) => {
+        const layerResults = results.filter((result) => matchesSearchLayer(
+          result.observation.id,
+          result.sessionId,
+          targetLayer,
+          result.layer ?? getSearchIndex().layerOf(result.observation.id),
+        ));
+        const projectResults = matchesProject
+          ? await filterProjectResults(layerResults, (result) => matchesProject(result.observation.id, result.sessionId))
+          : layerResults;
 
-      const compact: CompactSearchResult[] = filteredHybrid.map((r) => ({
-        obsId: r.observation.id,
-        sessionId: r.sessionId,
-        title: r.observation.title,
-        type: r.observation.type,
-        score: r.combinedScore,
-        timestamp: r.observation.timestamp,
+        return filterAgentId
+          ? projectResults
+              .filter((r) => r.observation.agentId === filterAgentId)
+              .slice(0, limit)
+          : projectResults.slice(0, limit);
+      };
+
+      let filteredHybrid = await scopeResults(hybridResults);
+      if ((filterAgentId || project) && filteredHybrid.length < limit && getSearchIndex().size > overFetchLimit) {
+        try {
+          const deeper = await scopeResults(
+            await searchFn(data.query, SCOPED_RETRY_CANDIDATES, targetLayer, authorizeGraph, hybridRequest),
+          );
+          const seen = new Set(deeper.map((result) => result.observation.id));
+          filteredHybrid = [
+            ...deeper,
+            ...filteredHybrid.filter((result) => !seen.has(result.observation.id)),
+          ].slice(0, limit);
+        } catch (err) {
+          logger.warn("Smart search deeper scoped ranking failed; keeping first-pass results", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      if ((filterAgentId || project) && !filteredHybrid.length && getSearchIndex().canSearchLiteralFallback(data.query)) {
+        const retryLimit = getSearchIndex().size > overFetchLimit ? SCOPED_RETRY_CANDIDATES : overFetchLimit;
+        hybridRequest.literalFallback = true;
+        hybridRequest.candidateCount = undefined;
+        filteredHybrid = await scopeResults(await searchFn(data.query, retryLimit, targetLayer, authorizeGraph, hybridRequest));
+        if (!filteredHybrid.length && (hybridRequest.candidateCount ?? 0) >= retryLimit) {
+          hybridRequest.literalFallback = "bm25";
+          filteredHybrid = await scopeResults(await searchFn(data.query, retryLimit, targetLayer, authorizeGraph, hybridRequest));
+        }
+      }
+
+      const compact: CompactSearchResult[] = await Promise.all(filteredHybrid.map(async (r) => {
+        const layer = r.layer ?? getSearchIndex().layerOf(r.observation.id) ?? getSearchResultLayer(r.observation.id, r.sessionId);
+        const memoryType = layer === "memory"
+          ? r.observation.memoryType
+            ?? (await kv.get<Memory>(KV.memories, r.observation.id).catch(() => null))?.type
+          : undefined;
+        return {
+          obsId: r.observation.id,
+          layer,
+          sessionId: r.sessionId,
+          title: r.observation.title,
+          type: r.observation.type,
+          ...(memoryType !== undefined && { memoryType }),
+          ...(r.observation.agentId !== undefined && { agentId: r.observation.agentId }),
+          score: r.combinedScore,
+          timestamp: r.observation.timestamp,
+        };
       }));
 
       void recordAccessBatch(
@@ -204,13 +290,6 @@ export function registerSmartSearchFunction(
         compact.map((r) => r.obsId),
       );
 
-      // #771: followup-rate diagnostic. Only fires for agent-initiated
-      // searches that carry a sessionId — viewer-originated searches
-      // (source === "viewer") and direct-sdk callers without a session
-      // anchor are skipped. The result-set comparison uses obsIds: a
-      // disjoint set under the window suggests the previous call's
-      // results were not used, which is our directional proxy for
-      // reader-failure-with-evidence.
       if (
         data.sessionId &&
         typeof data.sessionId === "string" &&
@@ -253,7 +332,7 @@ export function registerSmartSearchFunction(
       }
 
       logger.info("Smart search compact", {
-        query: data.query,
+        queryLength: data.query.length,
         results: compact.length,
         lessons: lessons.length,
       });
@@ -261,15 +340,17 @@ export function registerSmartSearchFunction(
         mode: "compact";
         results: CompactSearchResult[];
         lessons?: CompactLessonResult[];
+        graphSkipped?: boolean;
       } = { mode: "compact", results: compact };
       if (includeLessons) response.lessons = lessons;
+      if (hybridRequest.graphSkipped) response.graphSkipped = true;
       return response;
     },
   );
 }
 
 async function recallLessons(
-  sdk: ISdk,
+  sdk: IIIClient,
   query: string,
   limit: number,
   project?: string,
@@ -333,8 +414,8 @@ async function detectFollowup(
   logger.info("Smart search followup detected", {
     sessionId,
     windowSeconds: Math.round(windowMs / 1000),
-    priorQuery: prior.query,
-    nextQuery: query,
+    priorQueryLength: typeof prior.query === "string" ? prior.query.length : 0,
+    nextQueryLength: query.length,
     priorResultCount: priorIds.length,
     nextResultCount: currentIds.length,
   });
@@ -344,12 +425,23 @@ async function findObservation(
   kv: StateKV,
   obsId: string,
   sessionIdHint?: string,
-): Promise<CompressedObservation | null> {
+): Promise<{ observation: CompressedObservation; layer: SearchResultLayer } | null> {
+  const memory = await kv.get<Memory>(KV.memories, obsId);
+  if (memory && memory.isLatest !== false) return { observation: memoryToObservation(memory), layer: "memory" };
+
   if (sessionIdHint) {
     const obs = await kv
       .get<CompressedObservation>(KV.observations(sessionIdHint), obsId)
       .catch(() => null);
-    if (obs) return obs;
+    if (obs) return { observation: obs, layer: "observation" };
+  }
+
+  const indexedSessionId = await lookupObservationSession(kv, obsId);
+  if (indexedSessionId) {
+    const obs = await kv
+      .get<CompressedObservation>(KV.observations(indexedSessionId), obsId)
+      .catch(() => null);
+    if (obs) return { observation: obs, layer: "observation" };
   }
 
   const sessions = await kv.list<{ id: string }>(KV.sessions);
@@ -360,8 +452,44 @@ async function findObservation(
         kv.get<CompressedObservation>(KV.observations(s.id), obsId).catch(() => null),
       ),
     );
-    const found = results.find((r) => r !== null);
-    if (found) return found;
+    const foundIndex = results.findIndex((r) => r !== null);
+    if (foundIndex !== -1) {
+      const found = results[foundIndex] as CompressedObservation;
+      await indexObservationSession(kv, obsId, batch[foundIndex].id).catch(
+        () => {},
+      );
+      return { observation: found, layer: "observation" };
+    }
   }
   return null;
+}
+
+function makeProjectMatcher(kv: StateKV, project: string): (obsId: string, sessionId: string) => Promise<boolean> {
+  const memories = new Map<string, Promise<Memory | null>>();
+  const sessions = new Map<string, Promise<{ project?: string } | null>>();
+  return async (obsId, sessionId) => {
+    let memoryRead = memories.get(obsId);
+    if (!memoryRead) {
+      memoryRead = kv.get<Memory>(KV.memories, obsId);
+      memories.set(obsId, memoryRead);
+    }
+    const memory = await memoryRead;
+    if (memory?.project !== undefined) return memory.project === project;
+    let sessionRead = sessions.get(sessionId);
+    if (!sessionRead) {
+      sessionRead = kv.get<{ project?: string }>(KV.sessions, sessionId);
+      sessions.set(sessionId, sessionRead);
+    }
+    return (await sessionRead)?.project === project;
+  };
+}
+
+async function filterProjectResults<T>(items: T[], matches: (item: T) => Promise<boolean>): Promise<T[]> {
+  const scoped: T[] = [];
+  for (let offset = 0; offset < items.length; offset += 10) {
+    const batch = items.slice(offset, offset + 10);
+    const selected = await Promise.all(batch.map(matches));
+    scoped.push(...batch.filter((_, index) => selected[index]));
+  }
+  return scoped;
 }

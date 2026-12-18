@@ -21,6 +21,8 @@ const EXPECTED_COPILOT_MCP_COMMAND =
         args: ["-y", "@agentmemory/mcp"],
       };
 
+const EXPECTED_MCP_COMMAND = process.platform === "win32" ? "cmd" : "npx";
+
 describe("agentmemory connect — dispatcher", () => {
   it("resolves every known agent by lowercase name", () => {
     for (const name of knownAgents()) {
@@ -44,25 +46,30 @@ describe("agentmemory connect — dispatcher", () => {
     expect(knownAgents().sort()).toEqual(
       [
         "antigravity",
+        "antigravity-cli",
         "claude-code",
         "cline",
         "copilot-cli",
         "codex",
         "continue",
         "cursor",
+    "devin",
         "droid",
+        "dsh",
         "gemini-cli",
         "hermes",
         "kiro",
+        "opencode",
         "openclaw",
         "openhuman",
         "pi",
+        "omp",
         "qwen",
         "warp",
         "zed",
       ].sort(),
     );
-    expect(ADAPTERS.length).toBe(17);
+    expect(ADAPTERS.length).toBe(22);
   });
 
   it("every adapter exposes detect() and install()", () => {
@@ -71,6 +78,15 @@ describe("agentmemory connect — dispatcher", () => {
       expect(typeof a.install).toBe("function");
       expect(typeof a.name).toBe("string");
       expect(typeof a.displayName).toBe("string");
+    }
+  });
+
+  it("every adapter declares a category so onboarding never needs a separate list", () => {
+    for (const a of ADAPTERS) {
+      expect(
+        ["native", "mcp"].includes(a.category as string),
+        `adapter ${a.name} must set category to "native" or "mcp"`,
+      ).toBe(true);
     }
   });
 });
@@ -86,6 +102,7 @@ describe("agentmemory connect — claude-code adapter (mock filesystem)", () => 
     originalUserprofile = process.env["USERPROFILE"];
     process.env["HOME"] = tmpHome;
     process.env["USERPROFILE"] = tmpHome;
+    vi.stubEnv("CLAUDE_CONFIG_DIR", undefined);
     vi.resetModules();
   });
 
@@ -95,6 +112,7 @@ describe("agentmemory connect — claude-code adapter (mock filesystem)", () => 
     if (originalUserprofile !== undefined)
       process.env["USERPROFILE"] = originalUserprofile;
     else delete process.env["USERPROFILE"];
+    vi.unstubAllEnvs();
     rmSync(tmpHome, { recursive: true, force: true });
     vi.resetModules();
   });
@@ -124,7 +142,7 @@ describe("agentmemory connect — claude-code adapter (mock filesystem)", () => 
     expect(first.kind).toBe("installed");
 
     const config = JSON.parse(readFileSync(join(tmpHome, ".claude.json"), "utf-8"));
-    expect(config.mcpServers.agentmemory.command).toBe("npx");
+    expect(config.mcpServers.agentmemory.command).toBe(EXPECTED_MCP_COMMAND);
     expect(config.mcpServers.agentmemory.args).toContain("@agentmemory/mcp");
     expect(config.mcpServers.other.command).toBe("x");
 
@@ -132,7 +150,7 @@ describe("agentmemory connect — claude-code adapter (mock filesystem)", () => 
     expect(second.kind).toBe("already-wired");
   });
 
-  it("install() writes env passthrough block for AGENTMEMORY_URL + AGENTMEMORY_SECRET (#375)", async () => {
+  it("install() writes env passthrough block for AGENTMEMORY_URL + AGENTMEMORY_SECRET", async () => {
     // Remote deployments (k8s, reverse proxy) set AGENTMEMORY_URL +
     // AGENTMEMORY_SECRET in the shell. The wired MCP entry must honour
     // those via ${VAR} expansion so a single entry covers both local
@@ -204,6 +222,80 @@ describe("agentmemory connect — claude-code adapter (mock filesystem)", () => 
       expect(existsSync(result.backupPath!)).toBe(true);
       expect(result.backupPath!).toContain(join(".agentmemory", "backups"));
     }
+  });
+});
+
+describe("agentmemory connect — opencode adapter", () => {
+  let tmpHome: string;
+  let originalHome: string | undefined;
+  let originalUserprofile: string | undefined;
+
+  beforeEach(() => {
+    tmpHome = mkdtempSync(join(tmpdir(), "am-opencode-"));
+    originalHome = process.env["HOME"];
+    originalUserprofile = process.env["USERPROFILE"];
+    process.env["HOME"] = tmpHome;
+    process.env["USERPROFILE"] = tmpHome;
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    if (originalHome !== undefined) process.env["HOME"] = originalHome;
+    else delete process.env["HOME"];
+    if (originalUserprofile !== undefined)
+      process.env["USERPROFILE"] = originalUserprofile;
+    else delete process.env["USERPROFILE"];
+    rmSync(tmpHome, { recursive: true, force: true });
+    vi.resetModules();
+  });
+
+  const cfgPath = () =>
+    join(tmpHome, ".config", "opencode", "opencode.json");
+
+  async function loadOpencode(): Promise<ConnectAdapter> {
+    const mod = await import("../src/cli/connect/opencode.js?t=" + Date.now());
+    return (mod as { adapter: ConnectAdapter }).adapter;
+  }
+
+  it("writes the opencode `mcp` schema (command as array) and preserves other servers", async () => {
+    require("node:fs").mkdirSync(join(tmpHome, ".config", "opencode"), {
+      recursive: true,
+    });
+    writeFileSync(
+      cfgPath(),
+      JSON.stringify({ mcp: { other: { type: "local", command: ["x"] } } }),
+    );
+
+    const a = await loadOpencode();
+    expect(a.name).toBe("opencode");
+    expect(a.detect()).toBe(true);
+
+    const first = await a.install({ dryRun: false, force: false });
+    expect(first.kind).toBe("installed");
+
+    const config = JSON.parse(readFileSync(cfgPath(), "utf-8"));
+    const entry = config.mcp.agentmemory;
+    expect(entry.type).toBe("local");
+    expect(Array.isArray(entry.command)).toBe(true);
+    expect(entry.command).toContain("@agentmemory/mcp");
+    expect(entry.enabled).toBe(true);
+    expect(config.mcp.other.command).toEqual(["x"]);
+
+    const second = await a.install({ dryRun: false, force: false });
+    expect(second.kind).toBe("already-wired");
+  });
+
+  it("dry-run does not mutate the file", async () => {
+    require("node:fs").mkdirSync(join(tmpHome, ".config", "opencode"), {
+      recursive: true,
+    });
+    const before = JSON.stringify({ mcp: {} });
+    writeFileSync(cfgPath(), before);
+
+    const a = await loadOpencode();
+    const result = await a.install({ dryRun: true, force: false });
+    expect(result.kind).toBe("installed");
+    expect(readFileSync(cfgPath(), "utf-8")).toBe(before);
   });
 });
 
@@ -399,21 +491,10 @@ describe("agentmemory connect — copilot-cli adapter (mock filesystem)", () => 
 });
 
 describe("agentmemory connect — stub adapters log + return stub", () => {
-  it("hermes adapter returns stub regardless of detect", async () => {
-    const { adapter } = await import("../src/cli/connect/hermes.js");
-    const result = await adapter.install({ dryRun: false, force: false });
-    expect(result.kind).toBe("stub");
-  });
-
   it("openhuman adapter returns stub", async () => {
     const { adapter } = await import("../src/cli/connect/openhuman.js");
     const result = await adapter.install({ dryRun: false, force: false });
     expect(result.kind).toBe("stub");
   });
 
-  it("pi adapter returns stub", async () => {
-    const { adapter } = await import("../src/cli/connect/pi.js");
-    const result = await adapter.install({ dryRun: false, force: false });
-    expect(result.kind).toBe("stub");
-  });
 });

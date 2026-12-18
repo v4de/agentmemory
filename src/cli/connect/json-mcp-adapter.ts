@@ -1,13 +1,16 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import * as p from "@clack/prompts";
-import type { ConnectAdapter, ConnectOptions, ConnectResult } from "./types.js";
+import type { AutoCapture, ConnectAdapter, ConnectOptions, ConnectResult, HookState } from "./types.js";
+import { hookState } from "./capture-notice.js";
 import {
   AGENTMEMORY_MCP_BLOCK,
   backupFile,
+  isAgentmemoryMcpEntry,
   logAlreadyWired,
   logBackup,
   logInstalled,
+  readJsonForUpdate,
   readJsonSafe,
   writeJsonAtomic,
 } from "./util.js";
@@ -19,32 +22,44 @@ export type JsonMcpAdapterConfig = {
   configPath: string;
   docs?: string;
   protocolNote?: string;
+  // Integration style for onboarding grouping. Defaults to "mcp" since a
+  // JSON MCP config writer is MCP-only by construction; hosts that also
+  // ship hooks (e.g. OpenClaw) pass "native".
+  category?: "native" | "mcp";
+  autoCapture?: AutoCapture;
   // Wrapper key under which servers live. Default "mcpServers".
   // Zed uses "context_servers"; otherwise same shape.
   wrapperKey?: string;
   // Extra fields merged into the agentmemory entry. Droid requires
   // type: "stdio"; other hosts ignore unknown fields.
   extraEntryFields?: Record<string, unknown>;
+  installHooks?: (opts: ConnectOptions) => ConnectResult;
 };
 
 type McpEntry = typeof AGENTMEMORY_MCP_BLOCK;
 type McpConfig = Record<string, unknown>;
 
-function entryMatches(entry: unknown): boolean {
-  if (!entry || typeof entry !== "object") return false;
-  const e = entry as Record<string, unknown>;
-  if (e["command"] !== "npx") return false;
-  const args = Array.isArray(e["args"]) ? (e["args"] as string[]) : [];
-  return args.includes("@agentmemory/mcp");
-}
+const entryMatches = isAgentmemoryMcpEntry;
 
 export function createJsonMcpAdapter(
   config: JsonMcpAdapterConfig,
 ): ConnectAdapter {
   const wrapperKey = config.wrapperKey ?? "mcpServers";
+  const runHooks = (opts: ConnectOptions, suffix: string): HookState | undefined => {
+    if (!opts.withHooks || !config.installHooks) return undefined;
+    const hookResult = config.installHooks(opts);
+    if (hookResult.kind === "skipped") {
+      p.log.warn(`${config.displayName} hooks skipped: ${hookResult.reason}.${suffix}`);
+    }
+    return hookState(hookResult);
+  };
+  const autoCapture: AutoCapture | undefined =
+    config.autoCapture ?? (config.installHooks ? "with-hooks" : undefined);
   return {
     name: config.name,
     displayName: config.displayName,
+    category: config.category ?? "mcp",
+    ...(autoCapture !== undefined && { autoCapture }),
     ...(config.docs !== undefined && { docs: config.docs }),
     ...(config.protocolNote !== undefined && {
       protocolNote: config.protocolNote,
@@ -55,7 +70,7 @@ export function createJsonMcpAdapter(
     },
 
     async install(opts: ConnectOptions): Promise<ConnectResult> {
-      const existing = readJsonSafe<McpConfig>(config.configPath);
+      const existing = readJsonForUpdate<McpConfig>(config.configPath);
       const next: McpConfig = existing ? { ...existing } : {};
       const servers: Record<string, McpEntry> = {
         ...((next[wrapperKey] as Record<string, McpEntry>) ?? {}),
@@ -64,14 +79,16 @@ export function createJsonMcpAdapter(
       const alreadyHas = entryMatches(servers["agentmemory"]);
       if (alreadyHas && !opts.force) {
         logAlreadyWired(config.displayName, config.configPath);
-        return { kind: "already-wired", mutatedPath: config.configPath };
+        const hooks = runHooks(opts, "");
+        return { kind: "already-wired", mutatedPath: config.configPath, ...(hooks && { hooks }) };
       }
 
       if (opts.dryRun) {
         p.log.info(
           `[dry-run] Would ${alreadyHas ? "overwrite" : "add"} ${wrapperKey}.agentmemory in ${config.configPath}`,
         );
-        return { kind: "installed", mutatedPath: config.configPath };
+        const hooks = runHooks(opts, "");
+        return { kind: "installed", mutatedPath: config.configPath, ...(hooks && { hooks }) };
       }
 
       let backupPath: string | undefined;
@@ -101,10 +118,14 @@ export function createJsonMcpAdapter(
       }
 
       logInstalled(config.displayName, config.configPath);
+
+      const hooks = runHooks(opts, " MCP wiring still applied.");
+
       return {
         kind: "installed",
         mutatedPath: config.configPath,
         ...(backupPath !== undefined && { backupPath }),
+        ...(hooks && { hooks }),
       };
     },
   };

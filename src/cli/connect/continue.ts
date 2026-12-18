@@ -6,9 +6,11 @@ import type { ConnectAdapter, ConnectOptions, ConnectResult } from "./types.js";
 import {
   AGENTMEMORY_MCP_BLOCK,
   backupFile,
+  isLegacyMcpCommand,
   logAlreadyWired,
   logBackup,
   logInstalled,
+  readJsonForUpdate,
   readJsonSafe,
   writeJsonAtomic,
 } from "./util.js";
@@ -73,6 +75,7 @@ function renderFreshYaml(): string {
 export const adapter: ConnectAdapter = {
   name: "continue",
   displayName: "Continue",
+  category: "mcp",
   docs: "https://github.com/rohitg00/agentmemory#other-agents",
   protocolNote:
     "→ Using MCP via ~/.continue/config.yaml (preferred) or config.json (legacy, only when no yaml).",
@@ -101,7 +104,7 @@ export const adapter: ConnectAdapter = {
 
     // Branch 2: legacy json present — modify in place.
     if (jsonExists) {
-      const existing = readJsonSafe<ContinueJsonConfig>(JSON_PATH);
+      const existing = readJsonForUpdate<ContinueJsonConfig>(JSON_PATH);
       const next: ContinueJsonConfig = existing ? { ...existing } : {};
       const servers = Array.isArray(next.mcpServers)
         ? [...next.mcpServers]
@@ -109,7 +112,8 @@ export const adapter: ConnectAdapter = {
 
       const idx = servers.findIndex((s) => s?.name === "agentmemory");
       const alreadyHas = idx >= 0 && entryIsAgentmemory(servers[idx]);
-      if (alreadyHas && !opts.force) {
+      const legacy = idx >= 0 && isLegacyMcpCommand(servers[idx]?.command, servers[idx]?.args);
+      if (alreadyHas && !legacy && !opts.force) {
         logAlreadyWired("Continue", JSON_PATH);
         return { kind: "already-wired", mutatedPath: JSON_PATH };
       }
@@ -124,7 +128,11 @@ export const adapter: ConnectAdapter = {
       const backupPath = backupFile(JSON_PATH, "continue");
       logBackup(backupPath);
 
-      const entry = buildEntry();
+      const fresh = buildEntry();
+      const entry =
+        legacy && !opts.force
+          ? { ...servers[idx], command: fresh.command, args: fresh.args }
+          : fresh;
       if (idx >= 0) servers[idx] = entry;
       else servers.push(entry);
       next.mcpServers = servers;

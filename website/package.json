@@ -9,6 +9,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "test": "node --test test/github-stats.test.mjs test/site.test.mjs",
     "lint": "next lint"
   },
   "dependencies": {
@@ -20,7 +21,7 @@
     "postcss": "^8.5.10"
   },
   "devDependencies": {
-    "@types/node": "^25.9.1",
+    "@types/node": "^26.6.2",
     "@types/react": "^19.2.16",
     "@types/react-dom": "^19.2.3",
     "typescript": "^6.0.3"

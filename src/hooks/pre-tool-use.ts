@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { contextInjectionEnabled, hookAuthHeaders, hookSetting, reportBlockedTransport, resolveHookEndpoint } from "./_endpoint.js";
+import { resolveProject, hookCwd } from "./_project.js";
 
 function isSdkChildContext(payload: unknown): boolean {
   if (process.env["AGENTMEMORY_SDK_CHILD"] === "1") return true;
@@ -6,35 +8,39 @@ function isSdkChildContext(payload: unknown): boolean {
   return (payload as { entrypoint?: unknown }).entrypoint === "sdk-ts";
 }
 
-// Pre-tool-use enrichment hook.
-//
-// THIS HOOK IS A NO-OP BY DEFAULT AS OF 0.8.10 (#143). Previously it
-// fired /agentmemory/enrich on every Edit/Write/Read/Glob/Grep tool call
-// and wrote up to 4000 chars of context to stdout. Claude Code reads
-// PreToolUse stdout and prepends it to the model's next turn, which meant
-// agentmemory was silently injecting ~1000 tokens into every tool turn
-// via the user's Claude Code session. On Claude Pro that burned entire
-// allocations in a handful of messages (@adrianricardo, #143).
-//
-// Users who explicitly want pre-tool enrichment opt in with:
-//   AGENTMEMORY_INJECT_CONTEXT=true   in ~/.agentmemory/.env
-// and restart Claude Code. Expect your session input token count to grow
-// proportionally with the number of file-touching tool calls per turn.
-const INJECT_CONTEXT = process.env["AGENTMEMORY_INJECT_CONTEXT"] === "true";
+const ENDPOINT = resolveHookEndpoint();
+const REST_URL = ENDPOINT.url;
 
-const REST_URL = process.env["AGENTMEMORY_URL"] || "http://localhost:3111";
-const SECRET = process.env["AGENTMEMORY_SECRET"] || "";
+const DEFAULT_ENRICH_TIMEOUT_MS = 2000;
 
 function authHeaders(): Record<string, string> {
-  const h: Record<string, string> = { "Content-Type": "application/json" };
-  if (SECRET) h["Authorization"] = `Bearer ${SECRET}`;
-  return h;
+  return hookAuthHeaders(ENDPOINT);
+}
+
+const MAX_TIMER_MS = 2_147_483_647;
+
+function enrichTimeoutMs(): number {
+  const raw = hookSetting("AGENTMEMORY_ENRICH_TIMEOUT_MS")?.trim() ?? "";
+  const n = /^\d+$/.test(raw) ? Number(raw) : 0;
+  return n >= 1 && n <= MAX_TIMER_MS ? n : DEFAULT_ENRICH_TIMEOUT_MS;
+}
+
+function isPlainTextHost(): boolean {
+  return Boolean(process.env["FACTORY_PROJECT_DIR"] || process.env["DROID_PLUGIN_ROOT"]);
+}
+
+function contextPayload(data: Record<string, unknown>, context: string): string {
+  if (data.hook_event_name !== "PreToolUse" || isPlainTextHost()) return context;
+  return JSON.stringify({
+    hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: context },
+  });
 }
 
 async function main() {
   // Default off: exit immediately so we don't even open stdin. This keeps
   // Claude Code's tool-call hot path as cheap as possible.
-  if (!INJECT_CONTEXT) return;
+  if (!contextInjectionEnabled()) return;
+  if (reportBlockedTransport(ENDPOINT)) return;
 
   let input = "";
   for await (const chunk of process.stdin) {
@@ -48,7 +54,9 @@ async function main() {
     return;
   }
 
+  if (!data || typeof data !== "object") return;
   if (isSdkChildContext(data)) return;
+  if (typeof data.cursor_version === "string") return;
 
   const toolName =
     typeof data.tool_name === "string"
@@ -60,7 +68,8 @@ async function main() {
 
   const normalizedToolName = toolName.toLowerCase();
   const fileTools = ["edit", "write", "create", "read", "view", "glob", "grep"];
-  if (!fileTools.includes(normalizedToolName)) return;
+  const isPatch = normalizedToolName === "apply_patch";
+  if (!isPatch && !fileTools.includes(normalizedToolName)) return;
 
   const rawToolInput = data.tool_input ?? data.toolArgs;
   const toolInput =
@@ -74,9 +83,19 @@ async function main() {
     normalizedToolName === "grep"
       ? ["path", "file"]
       : ["file_path", "path", "file", "pattern"];
-  for (const key of fileKeys) {
-    const val = toolInput[key];
-    if (typeof val === "string" && val.length > 0) files.push(val);
+  if (isPatch) {
+    const patch = [rawToolInput, toolInput["patch"], toolInput["input"], toolInput["command"]].find(
+      (value): value is string => typeof value === "string",
+    );
+    for (const match of (patch ?? "").matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)) {
+      const file = match[1]!.trim();
+      if (file && !files.includes(file)) files.push(file);
+    }
+  } else {
+    for (const key of fileKeys) {
+      const val = toolInput[key];
+      if (typeof val === "string" && val.length > 0) files.push(val);
+    }
   }
   if (files.length === 0) return;
 
@@ -88,18 +107,21 @@ async function main() {
     }
   }
 
-  const rawSessionId = data.session_id || data.sessionId;
+  const rawSessionId = data.session_id || data.sessionId || data.conversation_id;
   const sessionId =
     typeof rawSessionId === "string" && rawSessionId.length > 0
       ? rawSessionId
       : "unknown";
-  const project =
+  const explicitProject =
     typeof data.project === "string" && data.project.trim().length > 0
       ? data.project.trim()
       : undefined;
+  const project = (explicitProject ?? resolveProject(hookCwd(data) || process.cwd())).trim();
+  if (!project) return;
 
   try {
     const res = await fetch(`${REST_URL}/agentmemory/enrich`, {
+      redirect: "error",
       method: "POST",
       headers: authHeaders(),
       body: JSON.stringify({
@@ -107,15 +129,15 @@ async function main() {
         files,
         terms,
         toolName,
-        ...(project !== undefined && { project }),
+        project,
       }),
-      signal: AbortSignal.timeout(2000),
+      signal: AbortSignal.timeout(enrichTimeoutMs()),
     });
 
     if (res.ok) {
       const result = (await res.json()) as { context?: string };
       if (result.context) {
-        process.stdout.write(result.context);
+        process.stdout.write(contextPayload(data, result.context));
       }
     }
   } catch {
@@ -123,4 +145,4 @@ async function main() {
   }
 }
 
-main();
+main().catch(() => process.exit(0));

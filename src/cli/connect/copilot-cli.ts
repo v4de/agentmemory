@@ -9,6 +9,7 @@ import {
   logAlreadyWired,
   logBackup,
   logInstalled,
+  readJsonForUpdate,
   readJsonSafe,
   writeJsonAtomic,
 } from "./util.js";
@@ -30,6 +31,8 @@ function entryMatches(entry: unknown): boolean {
 export const adapter: ConnectAdapter = {
   name: "copilot-cli",
   displayName: "GitHub Copilot CLI",
+  category: "native",
+  autoCapture: "plugin",
   docs: "https://github.com/rohitg00/agentmemory#github-copilot-cli",
   protocolNote:
     "→ Using MCP. Install the plugin too for full hooks/skills coverage.",
@@ -39,7 +42,7 @@ export const adapter: ConnectAdapter = {
   },
 
   async install(opts: ConnectOptions): Promise<ConnectResult> {
-    const existing = readJsonSafe<CopilotConfig>(COPILOT_MCP_JSON);
+    const existing = readJsonForUpdate<CopilotConfig>(COPILOT_MCP_JSON);
     const next: CopilotConfig = existing ? { ...existing } : {};
     const servers: Record<string, CopilotMcpEntry> = {
       ...((next.mcpServers as Record<string, CopilotMcpEntry>) ?? {}),

@@ -6,7 +6,7 @@ vi.mock("../src/logger.js", () => ({
 
 // AGENT_ID scope for multi-agent memory isolation.
 
-describe("loadAgentScope (#554)", () => {
+describe("loadAgentScope", () => {
   const ORIG = process.env["AGENT_ID"];
   beforeEach(() => {
     vi.resetModules();
@@ -43,7 +43,7 @@ describe("loadAgentScope (#554)", () => {
   });
 });
 
-describe("mem::remember stamps agentId on the Memory (#554)", () => {
+describe("mem::remember stamps agentId on the Memory", () => {
   const ORIG = process.env["AGENT_ID"];
   beforeEach(() => {
     vi.resetModules();
@@ -111,6 +111,36 @@ describe("mem::remember stamps agentId on the Memory (#554)", () => {
     })) as { memory: { id: string; agentId?: string } };
 
     expect(result.memory.agentId).toBe("developer");
+  });
+
+  const rememberAs = async (payload: Record<string, unknown>) => {
+    const { registerRememberFunction } = await import("../src/functions/remember.js");
+    const sdk = mockSdk();
+    registerRememberFunction(sdk as never, mockKV() as never);
+    const result = (await sdk.trigger("mem::remember", {
+      content: "bridge callers keep their own name",
+      type: "fact",
+      ...payload,
+    })) as { memory: { agentId?: string } };
+    return result.memory.agentId;
+  };
+
+  it("a shared server stamps the caller ahead of its own AGENT_ID", async () => {
+    process.env["AGENT_ID"] = "server";
+    process.env["AGENTMEMORY_AGENT_SCOPE"] = "shared";
+    expect(await rememberAs({ callerAgentId: "bridge" })).toBe("bridge");
+    expect(await rememberAs({ callerAgentId: "bridge", agentId: "explicit" })).toBe("explicit");
+  });
+
+  it("an isolated server stamps its own AGENT_ID and ignores the caller", async () => {
+    process.env["AGENT_ID"] = "server";
+    process.env["AGENTMEMORY_AGENT_SCOPE"] = "isolated";
+    try {
+      expect(await rememberAs({ callerAgentId: "bridge" })).toBe("server");
+      expect(await rememberAs({ callerAgentId: "bridge", agentId: "explicit" })).toBe("explicit");
+    } finally {
+      delete process.env["AGENTMEMORY_AGENT_SCOPE"];
+    }
   });
 
   it("body agentId overrides env AGENT_ID", async () => {
@@ -214,7 +244,7 @@ describe("mem::remember stamps agentId on the Memory (#554)", () => {
   });
 });
 
-describe("AGENTMEMORY_AGENT_SCOPE mode (#554)", () => {
+describe("AGENTMEMORY_AGENT_SCOPE mode", () => {
   const ORIG_ID = process.env["AGENT_ID"];
   const ORIG_MODE = process.env["AGENTMEMORY_AGENT_SCOPE"];
   beforeEach(() => {
